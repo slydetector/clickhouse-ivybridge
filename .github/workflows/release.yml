@@ -1,0 +1,196 @@
+name: release-pipeline
+
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Force-build this tag (e.g. v26.11.25.11-stable). Empty = auto-detect new stable tags.'
+        required: false
+        default: ''
+
+concurrency:
+  group: release-pipeline
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  FORK: slydetector/clickhouse-ivybridge
+  UPSTREAM: https://github.com/ClickHouse/ClickHouse
+  IMAGE: ghcr.io/slydetector/clickhouse-ivybridge
+  # Latest stable version at pipeline setup. Tags below this are never built
+  # (prevents a historical-tag explosion on the first run). New releases are
+  # always above this; bump only to change what counts as "new".
+  FLOOR: '26.11.25.11'
+
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.detect.outputs.matrix }}
+    steps:
+      - name: Mirror upstream and detect new stable tags
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+
+          # --- refs only, no object downloads ---
+          git ls-remote --tags "$UPSTREAM" 'refs/tags/v*-stable' | awk '{print $2}' \
+            | sed 's|refs/tags/||' | sort -u > /tmp/upstream-tags.txt
+          git ls-remote --tags "https://github.com/${FORK}.git" 'refs/tags/*' | awk '{print $2}' \
+            | sed 's|refs/tags/||' | sort -u > /tmp/fork-tags.txt
+          fork_master=$(git ls-remote "https://github.com/${FORK}.git" refs/heads/master | awk '{print $1}')
+          up_master=$(git ls-remote "$UPSTREAM" refs/heads/master | awk '{print $1}')
+
+          # --- tags already published on GHCR (authenticated; package may be private) ---
+          ghcr_token=$(curl -sf -H "Authorization: Bearer ${GH_TOKEN}" \
+            "https://ghcr.io/token?scope=repository:slydetector/clickhouse-ivybridge:pull" \
+            | jq -r .token || true)
+          if [ -n "${ghcr_token:-}" ]; then
+            curl -sf -H "Authorization: Bearer ${ghcr_token}" \
+              "https://ghcr.io/v2/slydetector/clickhouse-ivybridge/tags/list" \
+              | jq -r '.tags[]?' > /tmp/ghcr-tags.txt 2>/dev/null || : > /tmp/ghcr-tags.txt
+          else
+            : > /tmp/ghcr-tags.txt
+          fi
+
+          # --- candidates: forced tag, else >= FLOOR, not on GHCR ---
+          : > /tmp/new-tags.txt
+          if [ -n "$FORCE_TAG" ]; then
+            echo "$FORCE_TAG" >> /tmp/new-tags.txt
+          else
+            while read -r t; do
+              v="${t#v}"; v="${v%-stable}"
+              smallest=$(printf '%s\n%s\n' "$FLOOR" "$v" | sort -V | head -1)
+              [ "$smallest" = "$FLOOR" ] || continue          # below floor: skip
+              grep -qx "$v" /tmp/ghcr-tags.txt && continue    # already built: skip
+              echo "$t" >> /tmp/new-tags.txt
+            done < /tmp/upstream-tags.txt
+          fi
+
+          # --- mirror master (depth-1, force) when it moved ---
+          git init -q "$RUNNER_TEMP/mirror"
+          cd "$RUNNER_TEMP/mirror"
+          git remote add upstream "$UPSTREAM"
+          git remote add fork "https://x-access-token:${GH_TOKEN}@github.com/${FORK}.git"
+          if [ "$fork_master" != "$up_master" ]; then
+            git fetch -q --depth 1 upstream master
+            git push -q fork +FETCH_HEAD:master
+          fi
+
+          # --- mirror candidate tags missing from the fork ---
+          while read -r t; do
+            [ -z "$t" ] && continue
+            if ! grep -qx "$t" /tmp/fork-tags.txt; then
+              git fetch -q --depth 1 upstream "refs/tags/$t:refs/tags/$t"
+              git push -q fork "refs/tags/$t:refs/tags/$t"
+            fi
+          done < /tmp/new-tags.txt
+
+          # --- matrix output ---
+          {
+            echo -n '['
+            first=1
+            while read -r t; do
+              [ -z "$t" ] && continue
+              v="${t#v}"; v="${v%-stable}"
+              [ $first -eq 0 ] && echo -n ','
+              first=0
+              printf '{"tag":"%s","version":"%s"}' "$t" "$v"
+            done < /tmp/new-tags.txt
+            echo ']'
+          } > /tmp/matrix.json
+          echo "matrix to build: $(cat /tmp/matrix.json)"
+          echo "matrix=$(cat /tmp/matrix.json)" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: sync
+    if: needs.sync.outputs.matrix != '[]' && needs.sync.outputs.matrix != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 900
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.sync.outputs.matrix) }}
+    env:
+      TAG: ${{ matrix.tag }}
+      V: ${{ matrix.version }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout tag (shallow + submodules)
+        run: |
+          git clone --depth 1 --branch "$TAG" --recurse-submodules --shallow-submodules --jobs 8 \
+            "https://github.com/${FORK}.git" source
+
+      - name: Apply fork patch
+        run: |
+          curl -sfL "https://raw.githubusercontent.com/${FORK}/ci/patches/ivybridge-cpu.patch" \
+            -o /tmp/ivybridge.patch
+          git -C source apply /tmp/ivybridge.patch
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build ccache cmake python3 nasm yasm gawk wget gnupg qemu-user jq
+          # Clang 22 + LLD from apt.llvm.org (ClickHouse requires clang >= 22)
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor -o /etc/apt/trusted.gpg.d/llvm-snapshot.gpg
+          echo "deb https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm22.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-22 lld-22
+          sudo ln -sf /usr/bin/clang-22 /usr/local/bin/clang
+          sudo ln -sf /usr/bin/clang++-22 /usr/local/bin/clang++
+          sudo ln -sf /usr/bin/ld.lld-22 /usr/local/bin/ld.lld
+          # Rust: the exact nightly the tag's corrosion-cmake pins, + rust-src + musl target
+          RUST_TOOLCHAIN=$(grep -oP 'set\(Rust_TOOLCHAIN "\K[^"]+' \
+            source/contrib/corrosion-cmake/CMakeLists.txt)
+          echo "Rust toolchain: $RUST_TOOLCHAIN"
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain "$RUST_TOOLCHAIN" --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal \
+            --component rust-src --target x86_64-unknown-linux-musl
+
+      - name: Configure
+        run: |
+          cmake -S source -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DX86_ARCH=ivybridge
+
+      - name: Build
+        run: |
+          ninja -C build clickhouse
+
+      - name: Verify (static link, qemu ISA gates)
+        run: |
+          if ! ldd build/programs/clickhouse 2>&1 | grep -q 'not a dynamic executable\|statically linked'; then
+            echo "FAIL: binary is not statically linked:"; ldd build/programs/clickhouse; exit 1
+          fi
+          curl -sfL "https://raw.githubusercontent.com/${FORK}/ci/verify-ivybridge.sh" -o verify.sh
+          chmod +x verify.sh
+          ./verify.sh build/programs/clickhouse build
+
+      - name: Publish binary to GitHub Release
+        run: |
+          gh release create "$TAG" --repo "$FORK" --title "$TAG (ivybridge)" \
+            --notes "Ivy Bridge-compatible ClickHouse $V: static musl binary built with -march=ivybridge." \
+            "build/programs/clickhouse#clickhouse-ivybridge-$V-amd64"
+
+      - name: Build and push Docker image
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u slydetector --password-stdin
+          docker buildx build \
+            -f source/docker/server/Dockerfile \
+            --build-arg single_binary_location_url="https://github.com/${FORK}/releases/download/${TAG}/clickhouse-ivybridge-$V-amd64" \
+            --platform linux/amd64 \
+            -t "$IMAGE:$V" -t "$IMAGE:latest" \
+            --push source/docker/server
+
+      - name: Post-publish smoke test
+        run: |
+          docker run --rm --entrypoint /usr/bin/clickhouse "$IMAGE:$V" local -q 'SELECT 1'

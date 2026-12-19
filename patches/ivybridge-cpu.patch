@@ -1,0 +1,128 @@
+diff --git a/cmake/cpu_features.cmake b/cmake/cpu_features.cmake
+index 6eab9076e..ef8e2317c 100644
+--- a/cmake/cpu_features.cmake
++++ b/cmake/cpu_features.cmake
+@@ -106,6 +106,15 @@ elseif (ARCH_AMD64)
+     #   4 - AVX-512F/BW/CD/DQ/VL
+     set (X86_ARCH_LEVEL "3" CACHE STRING "x86-64 microarchitecture level (1, 2, 3, 4)")
+     set_property (CACHE X86_ARCH_LEVEL PROPERTY STRINGS "1" "2" "3" "4")
++    # Explicit -march target for microarchitectures between psABI levels (e.g. 'ivybridge' =
++    # x86-64-v2 + AVX + F16C + PCLMULQDQ, no AVX2/FMA/BMI/MOVBE). When set, overrides the
++    # -march derived from X86_ARCH_LEVEL; X86_ARCH_LEVEL is pinned to 2 so that level-based
++    # gates elsewhere in the build see a v2 baseline.
++    set (X86_ARCH "" CACHE STRING "explicit -march target (empty = derive from X86_ARCH_LEVEL)")
++
++    if (X86_ARCH)
++        set (X86_ARCH_LEVEL "2" CACHE INTERNAL "")
++    endif ()
+ 
+     if (NOT X86_ARCH_LEVEL MATCHES "^[1-4]$")
+         message (FATAL_ERROR "X86_ARCH_LEVEL must be one of: 1, 2, 3, 4 (got '${X86_ARCH_LEVEL}')")
+@@ -140,7 +149,15 @@ elseif (ARCH_AMD64)
+     # ClickHouse can be cross-compiled (e.g. on an ARM host for x86) but it is also possible to build ClickHouse on x86 w/o AVX for x86 w/
+     # AVX. We only assume that the compiler can emit certain SIMD instructions, we don't care if the host system is able to run the binary.
+ 
+-    if (X86_ARCH_LEVEL VERSION_GREATER_EQUAL 2)
++    if (X86_ARCH)
++        set (COMPILER_FLAGS "${COMPILER_FLAGS} -march=${X86_ARCH}")
++        list (APPEND RUSTFLAGS_CPU "-C" "target-cpu=${X86_ARCH}")
++
++        # PCLMULQDQ is part of the ClickHouse baseline (see below) and is included in every
++        # -march target we allow here; keep it explicit.
++        set (COMPILER_FLAGS "${COMPILER_FLAGS} -mpclmul")
++        list (APPEND RUSTFLAGS_CPU "-C" "target-feature=+pclmulqdq")
++    elseif (X86_ARCH_LEVEL VERSION_GREATER_EQUAL 2)
+         set (COMPILER_FLAGS "${COMPILER_FLAGS} -march=x86-64-v${X86_ARCH_LEVEL}")
+         list (APPEND RUSTFLAGS_CPU "-C" "target-cpu=x86-64-v${X86_ARCH_LEVEL}")
+ 
+diff --git a/contrib/libllvmlibc-cmake/string/memmem.cpp b/contrib/libllvmlibc-cmake/string/memmem.cpp
+index 960d60827..025cd3247 100644
+--- a/contrib/libllvmlibc-cmake/string/memmem.cpp
++++ b/contrib/libllvmlibc-cmake/string/memmem.cpp
+@@ -198,7 +198,10 @@ CH_AVX512_CLONE void *memmem_avx512(const char *h, const char *n, size_t nlen,
+ }
+ 
+ // AVX2: 32 candidate positions per iteration via vpmovmskb (the v3 default).
+-__attribute__((target("arch=x86-64-v3"), noinline, flatten)) void *
++// Explicit feature list: `arch=x86-64-v3` drops global features that are
++// arch-derived under a non-level -march (e.g. -march=ivybridge), which breaks
++// the always_inline intrinsics here.
++__attribute__((target("avx,avx2,bmi,bmi2,f16c,fma,lzcnt,movbe,pclmul,xsaveopt,fsgsbase"), noinline, flatten)) void *
+ memmem_avx2(const char *h, const char *n, size_t nlen, size_t end) {
+   const __m256i first = _mm256_set1_epi8(n[0]);
+   const __m256i last = _mm256_set1_epi8(n[nlen - 1]);
+diff --git a/contrib/libllvmlibc-cmake/string/x86_cpu_dispatch.h b/contrib/libllvmlibc-cmake/string/x86_cpu_dispatch.h
+index ad35631fa..bc851084b 100644
+--- a/contrib/libllvmlibc-cmake/string/x86_cpu_dispatch.h
++++ b/contrib/libllvmlibc-cmake/string/x86_cpu_dispatch.h
+@@ -54,7 +54,12 @@ static inline uint32_t cpu_level() noexcept {
+ 
+ // v4-attributed clone: gets ZMM codegen on a v3 TU, `no-prefer-256-bit` picks
+ // ZMM over 2xYMM, `no_stack_protector` keeps the dispatch tail-call a plain jmp.
++// Explicit feature list instead of `arch=x86-64-v4`: with a non-level global
++// -march (e.g. -march=ivybridge), `arch=` replacement drops global features
++// that are arch-derived there (pclmul, xsaveopt, ...), which breaks the
++// always_inline AVX-512 intrinsics below.
+ #define CH_AVX512_CLONE                                                        \
+-  __attribute__((target("arch=x86-64-v4,no-prefer-256-bit"), noinline,         \
++  __attribute__((target("avx512f,avx512bw,avx512cd,avx512dq,avx512vl,bmi2,"   \
++                        "pclmul,xsaveopt,no-prefer-256-bit"), noinline,        \
+                  flatten, no_stack_protector))
+ #define CH_NO_SSP __attribute__((no_stack_protector))
+diff --git a/src/Common/TargetSpecific.h b/src/Common/TargetSpecific.h
+index 1a509f2c8..245d2b33b 100644
+--- a/src/Common/TargetSpecific.h
++++ b/src/Common/TargetSpecific.h
+@@ -163,26 +163,40 @@ String toString(TargetArch arch);
+ /// v3 specialization there is no AVX2/YMM body to call at all. Selecting it needs no runtime check:
+ /// multi-target code is only built when the whole binary targets x86-64-v3 (see `src/CMakeLists.txt`).
+ /// Same rationale applies to `MULTITARGET_FUNCTION_X86_V4_V3` below.
+-#define X86_64_V3_FUNCTION_SPECIFIC_ATTRIBUTE __attribute__((target("arch=x86-64-v3")))
+-#define X86_64_V4_FUNCTION_SPECIFIC_ATTRIBUTE __attribute__((target("arch=x86-64-v4,no-prefer-256-bit")))
+-#define X86_64_ICELAKE_FUNCTION_SPECIFIC_ATTRIBUTE __attribute__((target("arch=icelake-server,no-prefer-256-bit")))
+-#define X86_64_SAPPHIRE_FUNCTION_SPECIFIC_ATTRIBUTE __attribute__((target("arch=sapphirerapids,no-prefer-256-bit")))
++// Explicit feature lists instead of `arch=` levels: with a non-level global
++// -march (e.g. -march=ivybridge), `arch=` replacement drops global features
++// that are arch-derived there (pclmul, fsgsbase, ...), which breaks the
++// always_inline intrinsics in the attributed functions.
++#define X86_64_V3_TARGET_FEATURES \
++    "avx,avx2,bmi,bmi2,f16c,fma,lzcnt,movbe,pclmul,xsaveopt,fsgsbase"
++#define X86_64_V4_TARGET_FEATURES \
++    "avx,avx2,bmi,bmi2,f16c,fma,lzcnt,movbe,pclmul,xsaveopt,fsgsbase,avx512f,avx512bw,avx512cd,avx512dq,avx512vl,no-prefer-256-bit"
++#define X86_64_ICELAKE_TARGET_FEATURES \
++    "avx,avx2,bmi,bmi2,f16c,fma,lzcnt,movbe,pclmul,xsaveopt,fsgsbase,aes,sha,clwb,gfni,vaes,vpclmulqdq,pconfig,avx512f,avx512bw,avx512cd,avx512dq,avx512vl,avx512vnni,avx512vbmi,avx512vbmi2,avx512vpopcntdq,avx512bitalg,avx512ifma,no-prefer-256-bit"
++#define X86_64_SAPPHIRE_TARGET_FEATURES \
++    "avx,avx2,bmi,bmi2,f16c,fma,lzcnt,movbe,pclmul,xsaveopt,fsgsbase,aes,sha,clwb,gfni,vaes,vpclmulqdq,pconfig,avx512f,avx512bw,avx512cd,avx512dq,avx512vl,avx512vnni,avx512vbmi,avx512vbmi2,avx512vpopcntdq,avx512bitalg,avx512ifma,avx512bf16,avx512fp16,avxvnni,amx-tile,amx-int8,amx-bf16,serialize,waitpkg,no-prefer-256-bit"
++
++#define X86_64_V3_FUNCTION_SPECIFIC_ATTRIBUTE __attribute__((target(X86_64_V3_TARGET_FEATURES)))
++#define X86_64_V4_FUNCTION_SPECIFIC_ATTRIBUTE __attribute__((target(X86_64_V4_TARGET_FEATURES)))
++#define X86_64_ICELAKE_FUNCTION_SPECIFIC_ATTRIBUTE __attribute__((target(X86_64_ICELAKE_TARGET_FEATURES)))
++#define X86_64_SAPPHIRE_FUNCTION_SPECIFIC_ATTRIBUTE __attribute__((target(X86_64_SAPPHIRE_TARGET_FEATURES)))
+ /// A single feature on top of the baseline rather than a level, for the reason given on TargetArch::x86_64_vaes.
+-#define X86_64_VAES_FUNCTION_SPECIFIC_ATTRIBUTE __attribute__((target("arch=x86-64-v3,vaes")))
+-/// VAES on 512-bit registers. arch=x86-64-v4 supplies the avx512f that the _mm512_aes* intrinsics require.
+-#define X86_64_VAES512_FUNCTION_SPECIFIC_ATTRIBUTE __attribute__((target("arch=x86-64-v4,vaes")))
++#define X86_64_VAES_FUNCTION_SPECIFIC_ATTRIBUTE __attribute__((target("avx,avx2,bmi,bmi2,f16c,fma,lzcnt,movbe,pclmul,xsaveopt,fsgsbase,vaes")))
++/// VAES on 512-bit registers. The v4 feature list supplies the avx512f that the _mm512_aes* intrinsics require.
++#define X86_64_VAES512_FUNCTION_SPECIFIC_ATTRIBUTE __attribute__((target("avx,avx2,bmi,bmi2,f16c,fma,lzcnt,movbe,pclmul,xsaveopt,fsgsbase,avx512f,avx512bw,avx512cd,avx512dq,avx512vl,vaes,no-prefer-256-bit")))
+ 
+ #define DEFAULT_FUNCTION_SPECIFIC_ATTRIBUTE
+ 
+-/// Begin target-specific code blocks using arch= for cleaner specification
++/// Begin target-specific code blocks with explicit feature lists (see the
++/// *_TARGET_FEATURES macros above for why `arch=` levels are not used).
+ #define BEGIN_X86_64_V3_SPECIFIC_CODE \
+-    _Pragma("clang attribute push(__attribute__((target(\"arch=x86-64-v3\"))),apply_to=function)")
++    _Pragma("clang attribute push(__attribute__((target(\"avx,avx2,bmi,bmi2,f16c,fma,lzcnt,movbe,pclmul,xsaveopt,fsgsbase\"))),apply_to=function)")
+ #define BEGIN_X86_64_V4_SPECIFIC_CODE \
+-    _Pragma("clang attribute push(__attribute__((target(\"arch=x86-64-v4,no-prefer-256-bit\"))),apply_to=function)")
++    _Pragma("clang attribute push(__attribute__((target(\"avx,avx2,bmi,bmi2,f16c,fma,lzcnt,movbe,pclmul,xsaveopt,fsgsbase,avx512f,avx512bw,avx512cd,avx512dq,avx512vl,no-prefer-256-bit\"))),apply_to=function)")
+ #define BEGIN_X86_64_ICELAKE_SPECIFIC_CODE \
+-    _Pragma("clang attribute push(__attribute__((target(\"arch=icelake-server,no-prefer-256-bit\"))),apply_to=function)")
++    _Pragma("clang attribute push(__attribute__((target(\"avx,avx2,bmi,bmi2,f16c,fma,lzcnt,movbe,pclmul,xsaveopt,fsgsbase,aes,sha,clwb,gfni,vaes,vpclmulqdq,pconfig,avx512f,avx512bw,avx512cd,avx512dq,avx512vl,avx512vnni,avx512vbmi,avx512vbmi2,avx512vpopcntdq,avx512bitalg,avx512ifma,no-prefer-256-bit\"))),apply_to=function)")
+ #define BEGIN_X86_64_SAPPHIRE_SPECIFIC_CODE \
+-    _Pragma("clang attribute push(__attribute__((target(\"arch=sapphirerapids,no-prefer-256-bit\"))),apply_to=function)")
++    _Pragma("clang attribute push(__attribute__((target(\"avx,avx2,bmi,bmi2,f16c,fma,lzcnt,movbe,pclmul,xsaveopt,fsgsbase,aes,sha,clwb,gfni,vaes,vpclmulqdq,pconfig,avx512f,avx512bw,avx512cd,avx512dq,avx512vl,avx512vnni,avx512vbmi,avx512vbmi2,avx512vpopcntdq,avx512bitalg,avx512ifma,avx512bf16,avx512fp16,avxvnni,amx-tile,amx-int8,amx-bf16,serialize,waitpkg,no-prefer-256-bit\"))),apply_to=function)")
+ 
+ #define END_TARGET_SPECIFIC_CODE \
+     _Pragma("clang attribute pop")

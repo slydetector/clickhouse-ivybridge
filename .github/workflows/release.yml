@@ -167,14 +167,12 @@ jobs:
         run: |
           ninja -C build clickhouse
 
-      - name: Verify (static link, qemu ISA gates)
+      - name: Verify (static link, qemu -cpu IvyBridge)
         run: |
           if ! ldd build/programs/clickhouse 2>&1 | grep -q 'not a dynamic executable\|statically linked'; then
             echo "FAIL: binary is not statically linked:"; ldd build/programs/clickhouse; exit 1
           fi
-          curl -sfL "https://raw.githubusercontent.com/${FORK}/ci/verify-ivybridge.sh" -o verify.sh
-          chmod +x verify.sh
-          ./verify.sh build/programs/clickhouse build
+          timeout 600 qemu-x86_64 -cpu IvyBridge build/programs/clickhouse --version
 
       - name: Publish binary to GitHub Release
         run: |

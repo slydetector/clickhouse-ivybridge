@@ -82,7 +82,12 @@ jobs:
           git remote add fork "https://x-access-token:${GH_TOKEN}@github.com/${FORK}.git"
           if [ "$fork_master" != "$up_master" ]; then
             git fetch -q --depth 1 upstream master
-            git push -q fork +FETCH_HEAD:master
+            # Best-effort: the fork's master is a cosmetic mirror (builds check out
+            # tags, nothing downstream reads master). GITHUB_TOKEN lacks the
+            # `workflows` scope GitHub requires to push refs that carry workflow
+            # files, so a rejected master push must not block the build.
+            git push -q fork +FETCH_HEAD:master \
+              || echo "::warning::master mirror push failed (non-fatal; builds use tags)"
           fi
 
           # --- mirror candidate tags missing from the fork ---

@@ -176,16 +176,26 @@ jobs:
 
       - name: Publish binary to GitHub Release
         run: |
-          gh release create "$TAG" --repo "$FORK" --title "$TAG (ivybridge)" \
-            --notes "Ivy Bridge-compatible ClickHouse $V: static musl binary built with -march=ivybridge." \
-            "build/programs/clickhouse#clickhouse-ivybridge-$V-amd64"
+          if ! gh release view "$TAG" --repo "$FORK" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$FORK" --title "$TAG (ivybridge)" \
+              --notes "Ivy Bridge-compatible ClickHouse $V: static musl binary built with -march=ivybridge."
+          fi
+          cp build/programs/clickhouse "clickhouse-ivybridge-$V-amd64"
+          gh release upload "$TAG" --repo "$FORK" --clobber "clickhouse-ivybridge-$V-amd64"
 
       - name: Build and push Docker image
         run: |
+          BIN_URL="https://github.com/${FORK}/releases/download/${TAG}/clickhouse-ivybridge-$V-amd64"
+          for i in $(seq 1 30); do
+            code=$(curl -sIL -o /dev/null -w '%{http_code}' "$BIN_URL" || true)
+            [ "$code" = "200" ] && break
+            echo "binary not ready yet (HTTP $code), retry $i/30 in 10s..."
+            sleep 10
+          done
           echo "$GH_TOKEN" | docker login ghcr.io -u slydetector --password-stdin
           docker buildx build \
             -f source/docker/server/Dockerfile \
-            --build-arg single_binary_location_url="https://github.com/${FORK}/releases/download/${TAG}/clickhouse-ivybridge-$V-amd64" \
+            --build-arg single_binary_location_url="$BIN_URL" \
             --platform linux/amd64 \
             -t "$IMAGE:$V" -t "$IMAGE:latest" \
             --push source/docker/server

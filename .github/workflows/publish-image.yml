@@ -1,0 +1,62 @@
+name: publish-image
+
+# Builds and pushes the Docker image from an already-published release
+# binary, without rebuilding. Use when the binary exists on a release but
+# the image is missing from GHCR (e.g. after a failed docker step).
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish the image for (e.g. v26.11.25.11-stable)'
+        required: true
+      asset:
+        description: 'Release asset name containing the clickhouse binary'
+        required: false
+        default: 'clickhouse'
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  FORK: slydetector/clickhouse-ivybridge
+  IMAGE: ghcr.io/slydetector/clickhouse-ivybridge
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout docker/server from tag
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.FORK }}
+          ref: ${{ inputs.tag }}
+          sparse-checkout: docker/server
+
+      - name: Build and push image
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG='${{ inputs.tag }}'
+          ASSET='${{ inputs.asset }}'
+          V="${TAG#v}"; V="${V%-stable}"
+          URL="https://github.com/${FORK}/releases/download/${TAG}/${ASSET}"
+          echo "binary URL: $URL"
+          # wait for the asset to be downloadable (release assets can lag upload slightly)
+          for i in $(seq 1 30); do
+            code=$(curl -sIL -o /dev/null -w '%{http_code}' "$URL" || true)
+            if [ "$code" = "200" ]; then break; fi
+            echo "asset not ready yet (HTTP $code), retry $i/30 in 10s..."
+            sleep 10
+          done
+          echo "$GH_TOKEN" | docker login ghcr.io -u slydetector --password-stdin
+          docker buildx build \
+            -f docker/server/Dockerfile \
+            --build-arg single_binary_location_url="$URL" \
+            --platform linux/amd64 \
+            -t "$IMAGE:$V" -t "$IMAGE:latest" \
+            --push docker/server
+          echo "pushed: $IMAGE:$V and $IMAGE:latest"

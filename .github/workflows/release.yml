@@ -37,7 +37,7 @@ jobs:
         name: Mirror upstream and detect new stable tags
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          MIRROR_TOKEN: ${{ secrets.MIRROR_TOKEN }}
+          MIRROR_SSH_KEY: ${{ secrets.MIRROR_SSH_KEY }}
           FORCE_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
@@ -80,12 +80,16 @@ jobs:
           git init -q "$RUNNER_TEMP/mirror"
           cd "$RUNNER_TEMP/mirror"
           git remote add upstream "$UPSTREAM"
-          # Git pushes need the `workflows` scope, which GITHUB_TOKEN lacks; it
-          # cannot push tag refs whose commit carries workflow files. Prefer
-          # MIRROR_TOKEN (a workflow-scoped PAT) when the secret is set, else fall
-          # back to GITHUB_TOKEN (fine for branch pushes, rejected for tags).
-          PUSH_TOKEN="${MIRROR_TOKEN:-$GH_TOKEN}"
-          git remote add fork "https://x-access-token:${PUSH_TOKEN}@github.com/${FORK}.git"
+          # Push to the fork over SSH with a dedicated deploy key. GITHUB_TOKEN
+          # lacks the `workflows` scope GitHub requires to push tag refs whose
+          # commit carries workflow files; a deploy key is exempt and never
+          # expires. The private key lives in the MIRROR_SSH_KEY repo secret.
+          mkdir -p "$HOME/.ssh"
+          chmod 700 "$HOME/.ssh"
+          printf '%s\n' "$MIRROR_SSH_KEY" > "$HOME/.ssh/ivybridge_deploy_key"
+          chmod 600 "$HOME/.ssh/ivybridge_deploy_key"
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/ivybridge_deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+          git remote add fork "git@github.com:${FORK}.git"
           if [ "$fork_master" != "$up_master" ]; then
             git fetch -q --depth 1 upstream master
             # Best-effort: the fork's master is a cosmetic mirror (builds check out

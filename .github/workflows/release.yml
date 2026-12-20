@@ -37,6 +37,7 @@ jobs:
         name: Mirror upstream and detect new stable tags
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MIRROR_TOKEN: ${{ secrets.MIRROR_TOKEN }}
           FORCE_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
@@ -79,7 +80,12 @@ jobs:
           git init -q "$RUNNER_TEMP/mirror"
           cd "$RUNNER_TEMP/mirror"
           git remote add upstream "$UPSTREAM"
-          git remote add fork "https://x-access-token:${GH_TOKEN}@github.com/${FORK}.git"
+          # Git pushes need the `workflows` scope, which GITHUB_TOKEN lacks; it
+          # cannot push tag refs whose commit carries workflow files. Prefer
+          # MIRROR_TOKEN (a workflow-scoped PAT) when the secret is set, else fall
+          # back to GITHUB_TOKEN (fine for branch pushes, rejected for tags).
+          PUSH_TOKEN="${MIRROR_TOKEN:-$GH_TOKEN}"
+          git remote add fork "https://x-access-token:${PUSH_TOKEN}@github.com/${FORK}.git"
           if [ "$fork_master" != "$up_master" ]; then
             git fetch -q --depth 1 upstream master
             # Best-effort: the fork's master is a cosmetic mirror (builds check out

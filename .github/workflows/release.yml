@@ -25,7 +25,7 @@ env:
   # Latest stable version at pipeline setup. Tags below this are never built
   # (prevents a historical-tag explosion on the first run). New releases are
   # always above this; bump only to change what counts as "new".
-  FLOOR: '26.11.25.11'
+  FLOOR: '26.12.2.9'
 
 jobs:
   sync:

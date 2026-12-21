@@ -47,9 +47,6 @@ jobs:
             | sed 's|refs/tags/||' | sort -u > /tmp/upstream-tags.txt
           git ls-remote --tags "https://github.com/${FORK}.git" 'refs/tags/*' | awk '{print $2}' \
             | sed 's|refs/tags/||' | sort -u > /tmp/fork-tags.txt
-          fork_master=$(git ls-remote "https://github.com/${FORK}.git" refs/heads/master | awk '{print $1}')
-          up_master=$(git ls-remote "$UPSTREAM" refs/heads/master | awk '{print $1}')
-
           # --- tags already published on GHCR (authenticated; package may be private) ---
           ghcr_token=$(curl -sf -H "Authorization: Bearer ${GH_TOKEN}" \
             "https://ghcr.io/token?scope=repository:slydetector/clickhouse-ivybridge:pull" \
@@ -76,7 +73,7 @@ jobs:
             done < /tmp/upstream-tags.txt
           fi
 
-          # --- mirror master (depth-1, force) when it moved ---
+          # --- git setup: mirror candidate tags to the fork over SSH (deploy key) ---
           git init -q "$RUNNER_TEMP/mirror"
           cd "$RUNNER_TEMP/mirror"
           git remote add upstream "$UPSTREAM"
@@ -90,15 +87,6 @@ jobs:
           chmod 600 "$HOME/.ssh/ivybridge_deploy_key"
           export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/ivybridge_deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
           git remote add fork "git@github.com:${FORK}.git"
-          if [ "$fork_master" != "$up_master" ]; then
-            git fetch -q --depth 1 upstream master
-            # Best-effort: the fork's master is a cosmetic mirror (builds check out
-            # tags, nothing downstream reads master). GITHUB_TOKEN lacks the
-            # `workflows` scope GitHub requires to push refs that carry workflow
-            # files, so a rejected master push must not block the build.
-            git push -q fork +FETCH_HEAD:master \
-              || echo "::warning::master mirror push failed (non-fatal; builds use tags)"
-          fi
 
           # --- mirror candidate tags missing from the fork ---
           while read -r t; do
